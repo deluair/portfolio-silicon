@@ -938,7 +938,7 @@ class Arm64Asm:
         self.emit(0)
 
         def _patch(rel_bytes: int) -> int:
-            assert rel_bytes % 4 == 0
+            assert rel_bytes % 4 == 0 and -(1 << 27) <= rel_bytes < (1 << 27)
             imm26 = (rel_bytes >> 2) & 0x3FFFFFF
             return 0x14000000 | imm26
 
@@ -949,7 +949,7 @@ class Arm64Asm:
         self.emit(0)
 
         def _patch(rel_bytes: int) -> int:
-            assert rel_bytes % 4 == 0
+            assert rel_bytes % 4 == 0 and -(1 << 27) <= rel_bytes < (1 << 27)
             imm26 = (rel_bytes >> 2) & 0x3FFFFFF
             return 0x94000000 | imm26
 

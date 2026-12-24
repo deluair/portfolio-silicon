@@ -234,14 +234,47 @@ def write_binary_payload(
     }
 
 
+def verify_existing_manifest(repo_root: pathlib.Path) -> None:
+    manifest_path = repo_root / "data" / "manifest.json"
+    if not manifest_path.exists():
+        raise SystemExit(f"ERROR: missing pinned manifest {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for rel, meta in manifest["files"].items():
+        p = repo_root / rel
+        if not p.exists():
+            raise SystemExit(f"ERROR: missing pinned file {rel}")
+        actual_sha = sha256_file(p)
+        actual_bytes = p.stat().st_size
+        if actual_sha != meta["sha256"] or actual_bytes != meta["bytes"]:
+            raise SystemExit(
+                f"ERROR: pinned hash/size mismatch for {rel}: "
+                f"expected {meta['sha256']} ({meta['bytes']} B), got {actual_sha} ({actual_bytes} B)"
+            )
+    print(f"Verified pinned manifest ({len(manifest['files'])} files OK).")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fetch and pin Kenneth French 49 Daily Industry Portfolios")
     parser.add_argument("--zip-cache", type=pathlib.Path, default=None, help="Optional local zip cache path")
+    parser.add_argument("--verify", action="store_true", help="Read-only verification of pinned files against manifest")
+    parser.add_argument(
+        "--update-pin",
+        action="store_true",
+        help="Explicitly allow overwriting existing data/manifest.json pins on upstream revision",
+    )
     args = parser.parse_args()
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
+    if args.verify:
+        verify_existing_manifest(repo_root)
+        return
+
     data_dir = repo_root / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = data_dir / "manifest.json"
+    existing_manifest = (
+        json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
+    )
 
     if args.zip_cache is not None and args.zip_cache.exists():
         zip_bytes = args.zip_cache.read_bytes()
@@ -251,22 +284,51 @@ def main() -> None:
             zip_bytes = resp.read()
 
     zip_sha256 = sha256_bytes(zip_bytes)
+    if (
+        existing_manifest is not None
+        and not args.update_pin
+        and zip_sha256 != existing_manifest.get("source_zip_sha256")
+    ):
+        raise SystemExit(
+            f"ERROR: upstream ZIP SHA-256 changed ({zip_sha256} != pinned "
+            f"{existing_manifest.get('source_zip_sha256')}). "
+            "Refusing to overwrite pinned dataset; pass --update-pin explicitly to accept a revision."
+        )
+
     industries, dates, returns, crsp_banner = parse_ff49_vw_daily(zip_bytes)
     T, N = returns.shape
     stride_n = ((N + 1) // 2) * 2
 
-    # Write clean CSV with LF line endings
-    csv_path = data_dir / "ff49_daily_2000_2026.csv"
-    with csv_path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(["date", *industries])
-        for dt, row in zip(dates, returns):
-            writer.writerow([dt, *[f"{v:.8f}" for v in row]])
+    # Build clean CSV bytes in memory (LF line endings) before committing to disk
+    csv_buf = io.StringIO()
+    writer = csv.writer(csv_buf, lineterminator="\n")
+    writer.writerow(["date", *industries])
+    for dt, row in zip(dates, returns):
+        writer.writerow([dt, *[f"{v:.8f}" for v in row]])
+    csv_bytes = csv_buf.getvalue().encode("utf-8")
+    csv_sha256 = sha256_bytes(csv_bytes)
 
-    # Build BL inputs and binary payload
+    # Build BL inputs and binary payload in memory before committing to disk
     w_mkt, P, Q, omega_diag, view_meta = build_bl_inputs(industries, returns, stride_n)
+    csv_path = data_dir / "ff49_daily_2000_2026.csv"
     bin_path = data_dir / "ff49_daily.bin"
-    bin_meta = write_binary_payload(bin_path, returns, w_mkt, P, Q, omega_diag)
+    tmp_bin_path = data_dir / ".ff49_daily.bin.tmp"
+    bin_meta = write_binary_payload(tmp_bin_path, returns, w_mkt, P, Q, omega_diag)
+
+    if existing_manifest is not None and not args.update_pin:
+        pinned_files = existing_manifest.get("files", {})
+        exp_csv = pinned_files.get("data/ff49_daily_2000_2026.csv", {}).get("sha256")
+        exp_bin = pinned_files.get("data/ff49_daily.bin", {}).get("sha256")
+        if csv_sha256 != exp_csv or bin_meta["sha256"] != exp_bin:
+            tmp_bin_path.unlink(missing_ok=True)
+            raise SystemExit(
+                f"ERROR: rebuilt dataset hashes differ from pinned manifest "
+                f"(csv={csv_sha256} vs {exp_csv}, bin={bin_meta['sha256']} vs {exp_bin}). "
+                "Refusing to overwrite; pass --update-pin explicitly to accept changes."
+            )
+
+    csv_path.write_bytes(csv_bytes)
+    tmp_bin_path.replace(bin_path)
 
     manifest = {
         "dataset": "Kenneth R. French 49 Daily Industry Portfolios (Value-Weighted)",
@@ -303,8 +365,8 @@ def main() -> None:
         ],
         "files": {
             "data/ff49_daily_2000_2026.csv": {
-                "bytes": csv_path.stat().st_size,
-                "sha256": sha256_file(csv_path),
+                "bytes": len(csv_bytes),
+                "sha256": csv_sha256,
             },
             "data/ff49_daily.bin": {
                 "bytes": bin_meta["bytes"],
@@ -313,8 +375,8 @@ def main() -> None:
         },
     }
 
-    manifest_path = data_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    if existing_manifest is None or args.update_pin:
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(
         f"Built dataset: T={T}, N={N} ({dates[0]}..{dates[-1]}), "
         f"windows={bin_meta['n_windows']}, bin={bin_meta['bytes']} B, "

@@ -1,7 +1,7 @@
 /*
  * NEON-intrinsics C baseline (<arm_neon.h>, -O3 -mcpu=native) for portfolio-silicon.
  *
- * Uses explicit 128-bit float64x2_t NEON SIMD with 2-row blocked outer-product
+ * Uses explicit 128-bit float64x2_t NEON SIMD with 4-row blocked outer-product
  * covariance accumulation, 4-wide unrolled matvec/Cholesky dots, and vectorized
  * SMO gradient updates — matching the exact blocking and timer boundaries of
  * dist/portfolio_arm64 (allocations strictly OUTSIDE timer).
@@ -129,7 +129,7 @@ static void chol_solve_neon(const double *L, size_t m, size_t ld, const double *
 
 static void matvec_neon(const double *A, const double *x, double *y, size_t N, size_t stride_N) {
     for (size_t i = 0; i < N; i++) {
-        y[i] = dot_neon(A + i * stride_N, x, stride_N);
+        y[i] = dot_neon(A + i * stride_N, x, N);
     }
 }
 
@@ -150,22 +150,31 @@ static void cov_and_lw_neon(
 ) {
     double inv_T = 1.0 / (double)T_rows;
     memset(mu, 0, stride_N * sizeof(double));
+    memset(x_buf0, 0, stride_N * sizeof(double));
+    memset(x_buf1, 0, stride_N * sizeof(double));
+    memset(x_buf2, 0, stride_N * sizeof(double));
+    memset(x_buf3, 0, stride_N * sizeof(double));
+
     for (size_t t = 0; t < T_rows; t++) {
         const double *Rt = R + t * stride_N;
-        for (size_t j = 0; j < stride_N; j += 2) {
+        size_t j = 0;
+        for (; j + 2 <= N; j += 2) {
             vst1q_f64(mu + j, vaddq_f64(vld1q_f64(mu + j), vld1q_f64(Rt + j)));
         }
+        if (j < N) mu[j] += Rt[j];
     }
     float64x2_t v_inv_T = vdupq_n_f64(inv_T);
-    for (size_t j = 0; j < stride_N; j += 2) {
-        vst1q_f64(mu + j, vmulq_f64(vld1q_f64(mu + j), v_inv_T));
+    size_t j_ms = 0;
+    for (; j_ms + 2 <= N; j_ms += 2) {
+        vst1q_f64(mu + j_ms, vmulq_f64(vld1q_f64(mu + j_ms), v_inv_T));
     }
+    if (j_ms < N) mu[j_ms] *= inv_T;
     for (size_t j = N; j < stride_N; j++) mu[j] = 0.0;
 
     memset(S, 0, N * stride_N * sizeof(double));
     double beta_raw = 0.0;
 
-    /* 4-row blocked NEON outer-product accumulation (identical blocking to portfolio_arm64) */
+    /* 4-row blocked NEON outer-product accumulation (excludes padding columns N..stride_N-1) */
     size_t t = 0;
     for (; t + 3 < T_rows; t += 4) {
         const double *R0 = R + t * stride_N;
@@ -176,7 +185,8 @@ static void cov_and_lw_neon(
         float64x2_t vn1 = vdupq_n_f64(0.0);
         float64x2_t vn2 = vdupq_n_f64(0.0);
         float64x2_t vn3 = vdupq_n_f64(0.0);
-        for (size_t j = 0; j < stride_N; j += 2) {
+        size_t j = 0;
+        for (; j + 2 <= N; j += 2) {
             float64x2_t vm = vld1q_f64(mu + j);
             float64x2_t d0 = vsubq_f64(vld1q_f64(R0 + j), vm);
             float64x2_t d1 = vsubq_f64(vld1q_f64(R1 + j), vm);
@@ -195,6 +205,13 @@ static void cov_and_lw_neon(
         double n1 = vaddvq_f64(vn1);
         double n2 = vaddvq_f64(vn2);
         double n3 = vaddvq_f64(vn3);
+        if (j < N) {
+            double mj = mu[j];
+            double d0 = R0[j] - mj; x_buf0[j] = d0; n0 += d0 * d0;
+            double d1 = R1[j] - mj; x_buf1[j] = d1; n1 += d1 * d1;
+            double d2 = R2[j] - mj; x_buf2[j] = d2; n2 += d2 * d2;
+            double d3 = R3[j] - mj; x_buf3[j] = d3; n3 += d3 * d3;
+        }
         beta_raw += n0 * n0 + n1 * n1 + n2 * n2 + n3 * n3;
 
         for (size_t i = 0; i < N; i++) {
@@ -203,49 +220,55 @@ static void cov_and_lw_neon(
             float64x2_t xi2 = vdupq_n_f64(x_buf2[i]);
             float64x2_t xi3 = vdupq_n_f64(x_buf3[i]);
             double *Si = S + i * stride_N;
-            size_t j = i & ~(size_t)1;
-            for (; j + 4 <= stride_N; j += 4) {
-                float64x2_t s0 = vld1q_f64(Si + j);
-                float64x2_t s1 = vld1q_f64(Si + j + 2);
-                s0 = vfmaq_f64(s0, xi0, vld1q_f64(x_buf0 + j));
-                s1 = vfmaq_f64(s1, xi0, vld1q_f64(x_buf0 + j + 2));
-                s0 = vfmaq_f64(s0, xi1, vld1q_f64(x_buf1 + j));
-                s1 = vfmaq_f64(s1, xi1, vld1q_f64(x_buf1 + j + 2));
-                s0 = vfmaq_f64(s0, xi2, vld1q_f64(x_buf2 + j));
-                s1 = vfmaq_f64(s1, xi2, vld1q_f64(x_buf2 + j + 2));
-                s0 = vfmaq_f64(s0, xi3, vld1q_f64(x_buf3 + j));
-                s1 = vfmaq_f64(s1, xi3, vld1q_f64(x_buf3 + j + 2));
-                vst1q_f64(Si + j, s0);
-                vst1q_f64(Si + j + 2, s1);
+            size_t jj = i & ~(size_t)1;
+            for (; jj + 4 <= stride_N; jj += 4) {
+                float64x2_t s0 = vld1q_f64(Si + jj);
+                float64x2_t s1 = vld1q_f64(Si + jj + 2);
+                s0 = vfmaq_f64(s0, xi0, vld1q_f64(x_buf0 + jj));
+                s1 = vfmaq_f64(s1, xi0, vld1q_f64(x_buf0 + jj + 2));
+                s0 = vfmaq_f64(s0, xi1, vld1q_f64(x_buf1 + jj));
+                s1 = vfmaq_f64(s1, xi1, vld1q_f64(x_buf1 + jj + 2));
+                s0 = vfmaq_f64(s0, xi2, vld1q_f64(x_buf2 + jj));
+                s1 = vfmaq_f64(s1, xi2, vld1q_f64(x_buf2 + jj + 2));
+                s0 = vfmaq_f64(s0, xi3, vld1q_f64(x_buf3 + jj));
+                s1 = vfmaq_f64(s1, xi3, vld1q_f64(x_buf3 + jj + 2));
+                vst1q_f64(Si + jj, s0);
+                vst1q_f64(Si + jj + 2, s1);
             }
-            for (; j < stride_N; j += 2) {
-                float64x2_t s0 = vld1q_f64(Si + j);
-                s0 = vfmaq_f64(s0, xi0, vld1q_f64(x_buf0 + j));
-                s0 = vfmaq_f64(s0, xi1, vld1q_f64(x_buf1 + j));
-                s0 = vfmaq_f64(s0, xi2, vld1q_f64(x_buf2 + j));
-                s0 = vfmaq_f64(s0, xi3, vld1q_f64(x_buf3 + j));
-                vst1q_f64(Si + j, s0);
+            for (; jj < stride_N; jj += 2) {
+                float64x2_t s0 = vld1q_f64(Si + jj);
+                s0 = vfmaq_f64(s0, xi0, vld1q_f64(x_buf0 + jj));
+                s0 = vfmaq_f64(s0, xi1, vld1q_f64(x_buf1 + jj));
+                s0 = vfmaq_f64(s0, xi2, vld1q_f64(x_buf2 + jj));
+                s0 = vfmaq_f64(s0, xi3, vld1q_f64(x_buf3 + jj));
+                vst1q_f64(Si + jj, s0);
             }
         }
     }
     for (; t < T_rows; t++) {
         const double *R0 = R + t * stride_N;
         float64x2_t vn0 = vdupq_n_f64(0.0);
-        for (size_t j = 0; j < stride_N; j += 2) {
+        size_t j = 0;
+        for (; j + 2 <= N; j += 2) {
             float64x2_t d0 = vsubq_f64(vld1q_f64(R0 + j), vld1q_f64(mu + j));
             vst1q_f64(x_buf0 + j, d0);
             vn0 = vfmaq_f64(vn0, d0, d0);
         }
         double n0 = vaddvq_f64(vn0);
+        if (j < N) {
+            double d0 = R0[j] - mu[j];
+            x_buf0[j] = d0;
+            n0 += d0 * d0;
+        }
         beta_raw += n0 * n0;
         for (size_t i = 0; i < N; i++) {
             float64x2_t xi0 = vdupq_n_f64(x_buf0[i]);
             double *Si = S + i * stride_N;
-            size_t j = i & ~(size_t)1;
-            for (; j < stride_N; j += 2) {
-                float64x2_t s0 = vld1q_f64(Si + j);
-                s0 = vfmaq_f64(s0, xi0, vld1q_f64(x_buf0 + j));
-                vst1q_f64(Si + j, s0);
+            size_t jj = i & ~(size_t)1;
+            for (; jj < stride_N; jj += 2) {
+                float64x2_t s0 = vld1q_f64(Si + jj);
+                s0 = vfmaq_f64(s0, xi0, vld1q_f64(x_buf0 + jj));
+                vst1q_f64(Si + jj, s0);
             }
         }
     }
@@ -440,8 +463,14 @@ static int solve_lo_gmvp_neon(
 
     matvec_neon(Sigma, w, sc->g, N, stride_N);
     double wg = dot_neon(w, sc->g, N);
+    double wsum_chk = 0.0;
     double gmin = sc->g[0];
-    for (size_t k = 1; k < N; k++) if (sc->g[k] < gmin) gmin = sc->g[k];
+    for (size_t k = 0; k < N; k++) {
+        if (!(w[k] >= 0.0)) return -1;
+        wsum_chk += w[k];
+        if (sc->g[k] < gmin) gmin = sc->g[k];
+    }
+    if (!(fabs(wsum_chk - 1.0) < 1e-10)) return -1;
     double gap = wg - gmin;
     if (gap < 0.0) gap = 0.0;
     *out_gap = gap;
@@ -464,16 +493,23 @@ static int solve_lo_frontier_neon(
         else { sc->active[k] = 0; w[k] = 0.0; }
     }
     for (size_t k = N; k < stride_N; k++) w[k] = 0.0;
-    double lam1 = 0.0, lam2 = 0.0;
+    double lam1 = 0.0, lam2_hat = 0.0, s_cur = 1.0;
 
     for (size_t it = 0; it < 200; it++) {
         size_t m = 0;
         for (size_t k = 0; k < N; k++) if (sc->active[k]) sc->idx[m++] = k;
         if (m < 2) return -1;
+        double s_a = 0.0;
+        for (size_t r = 0; r < m; r++) {
+            double d = fabs(mu[sc->idx[r]] - r_target);
+            if (d > s_a) s_a = d;
+        }
+        if (!(s_a > 0.0)) return -1;
+        double inv_sa = 1.0 / s_a;
         for (size_t r = 0; r < m; r++) {
             size_t ir = sc->idx[r];
             sc->ones[r] = 1.0;
-            sc->mu_a[r] = mu[ir];
+            sc->mu_a[r] = (mu[ir] - r_target) * inv_sa;
             for (size_t c = 0; c < m; c++) {
                 sc->subA[r * m + c] = Sigma[ir * stride_N + sc->idx[c]];
             }
@@ -488,12 +524,13 @@ static int solve_lo_frontier_neon(
             c += sc->mu_a[r] * sc->v[r];
         }
         double D = a * c - b * b;
-        if (!(D > 1e-30)) return -1;
-        lam1 = (c - b * r_target) / D;
-        lam2 = (a * r_target - b) / D;
+        if (!(a > 1e-15) || !(c > 0.0) || !(D > 1e-30) || !(D > 1e-15 * a * c)) return -1;
+        lam1 = c / D;
+        lam2_hat = -b / D;
+        s_cur = s_a;
         double min_ws = 1e300;
         for (size_t r = 0; r < m; r++) {
-            sc->w_star[r] = lam1 * sc->u[r] + lam2 * sc->v[r];
+            sc->w_star[r] = lam1 * sc->u[r] + lam2_hat * sc->v[r];
             if (sc->w_star[r] < min_ws) min_ws = sc->w_star[r];
         }
         if (min_ws < -1e-14) {
@@ -506,6 +543,7 @@ static int solve_lo_frontier_neon(
                     if (ratio < best_theta) { best_theta = ratio; drop_r = r; }
                 }
             }
+            if (!(best_theta >= 0.0 && best_theta <= 1.0 + 1e-12)) return -1;
             for (size_t r = 0; r < m; r++) {
                 size_t k = sc->idx[r];
                 double val = w[k] + best_theta * (sc->w_star[r] - w[k]);
@@ -524,9 +562,10 @@ static int solve_lo_frontier_neon(
         int found = 0;
         size_t j_add = 0;
         double s_add = -tol;
+        double inv_scur = 1.0 / s_cur;
         for (size_t k = 0; k < N; k++) {
             if (!sc->active[k]) {
-                double sk = sc->g[k] - lam1 - lam2 * mu[k];
+                double sk = sc->g[k] - lam1 - lam2_hat * ((mu[k] - r_target) * inv_scur);
                 if (sk < s_add) { s_add = sk; j_add = k; found = 1; }
             }
         }
@@ -536,16 +575,29 @@ static int solve_lo_frontier_neon(
 
     matvec_neon(Sigma, w, sc->g, N, stride_N);
     double gap = 0.0;
+    double w_sum = 0.0;
+    double ret_diff = 0.0;
+    double s_global = 0.0;
+    double inv_scur = 1.0 / s_cur;
     for (size_t k = 0; k < N; k++) {
-        double sk = sc->g[k] - lam1 - lam2 * mu[k];
+        if (!(w[k] >= 0.0)) return -1;
+        w_sum += w[k];
+        double md = mu[k] - r_target;
+        ret_diff += md * w[k];
+        double amd = fabs(md);
+        if (amd > s_global) s_global = amd;
+        double sk = sc->g[k] - lam1 - lam2_hat * (md * inv_scur);
         if (sc->active[k]) {
-            double a = fabs(sk);
-            if (a > gap) gap = a;
+            double a_sk = fabs(sk);
+            if (a_sk > gap) gap = a_sk;
         } else {
             if (-sk > gap) gap = -sk;
         }
     }
     *out_gap = gap;
+    if (!(fabs(w_sum - 1.0) < 1e-10)) return -1;
+    if (!(fabs(ret_diff) < 1e-10)) return -1;
+    if (!(s_global > 0.0) || !(fabs(ret_diff) < 1e-10 * s_global)) return -1;
     return (gap < 1e-10) ? 0 : -1;
 }
 
@@ -612,6 +664,7 @@ int main(int argc, char **argv) {
 
     size_t n_windows = (T - T_win) / step;
     size_t n_oos = n_windows * step;
+    if (n_oos < 2) { free(inbuf); return 3; }
     size_t out_doubles =
         9 * N + 3 * N * N + 4 * n_fr + n_fr * N + 2 * n_windows + 4 * n_oos + 16;
     size_t out_bytes = sizeof(OutHeader) + out_doubles * sizeof(double);
@@ -619,6 +672,7 @@ int main(int argc, char **argv) {
 
     /* Allocate all compute buffers OUTSIDE the timer */
     double *mu_buf = (double *)calloc(S_N, sizeof(double));
+    double *mu_cs = (double *)calloc(S_N, sizeof(double));
     double *x_buf0 = (double *)calloc(S_N, sizeof(double));
     double *x_buf1 = (double *)calloc(S_N, sizeof(double));
     double *x_buf2 = (double *)calloc(S_N, sizeof(double));
@@ -656,7 +710,11 @@ int main(int argc, char **argv) {
     sc.active = (uint8_t *)calloc(N, 1);
     sc.idx = (size_t *)calloc(N, sizeof(size_t));
 
-    if (!outbuf || !mu_buf || !S_pad || !Slw_pad || !L_pad || !sc.subL) {
+    if (!outbuf || !mu_buf || !mu_cs || !x_buf0 || !x_buf1 || !x_buf2 || !x_buf3 ||
+        !S_pad || !Slw_pad || !L_pad || !ones_N || !rhs_N || !u_vec || !v_vec || !v_raw ||
+        !w_tmp || !w_s_buf || !w_l_buf || !w_lo_buf || !w_ew || !A_bl || !B_bl || !LB_bl ||
+        !Ppi || !Bx || !BY || !Sbl_pad || !sc.g || !sc.subA || !sc.subL || !sc.ones ||
+        !sc.u || !sc.v || !sc.mu_a || !sc.w_star || !sc.active || !sc.idx) {
         return 6;
     }
 
@@ -697,18 +755,31 @@ int main(int argc, char **argv) {
     copy_unpadded_mat(S_pad, out_S_full, N, S_N);
     copy_unpadded_mat(Slw_pad, out_Slw_full, N, S_N);
 
+    /* Centered & scaled expected returns for cancellation-free unconstrained frontier */
+    double mu_bar = 0.0;
+    for (size_t i = 0; i < N; i++) mu_bar += mu_buf[i];
+    mu_bar /= (double)N;
+    double mu_scale = 0.0;
+    for (size_t i = 0; i < N; i++) {
+        double d = fabs(mu_buf[i] - mu_bar);
+        if (d > mu_scale) mu_scale = d;
+    }
+    if (!(mu_scale > 1e-15)) return 11;
+    double inv_mu_scale = 1.0 / mu_scale;
+    for (size_t i = 0; i < N; i++) mu_cs[i] = (mu_buf[i] - mu_bar) * inv_mu_scale;
+
     if (chol_factor_neon(S_pad, L_pad, N, S_N) != 0) return 11;
     chol_solve_neon(L_pad, N, S_N, ones_N, u_vec);
     for (size_t i = 0; i < N; i++) rhs_N[i] = mu_buf[i] - hdr.rf_daily;
     chol_solve_neon(L_pad, N, S_N, rhs_N, v_vec);
-    chol_solve_neon(L_pad, N, S_N, mu_buf, v_raw);
+    chol_solve_neon(L_pad, N, S_N, mu_cs, v_raw);
     double sum_uS = 0.0, sum_vS = 0.0, bS = 0.0;
     for (size_t i = 0; i < N; i++) {
         sum_uS += u_vec[i];
         sum_vS += v_vec[i];
         bS += v_raw[i];
     }
-    double cS = dot_neon(mu_buf, v_raw, N);
+    double cS = dot_neon(mu_cs, v_raw, N);
     if (!(sum_uS > 1e-15) || !(fabs(sum_vS) > 1e-15)) return 11;
     for (size_t i = 0; i < N; i++) {
         out_w_gmvp_s[i] = u_vec[i] / sum_uS;
@@ -716,19 +787,19 @@ int main(int argc, char **argv) {
     }
     double aS = sum_uS;
     double DS = aS * cS - bS * bS;
-    if (!(DS > 1e-30)) return 11;
+    if (!(cS > 0.0) || !(DS > 1e-30) || !(DS > 1e-15 * aS * cS)) return 11;
 
     if (chol_factor_neon(Slw_pad, L_pad, N, S_N) != 0) return 11;
     chol_solve_neon(L_pad, N, S_N, ones_N, u_vec);
     chol_solve_neon(L_pad, N, S_N, rhs_N, v_vec);
-    chol_solve_neon(L_pad, N, S_N, mu_buf, v_raw);
+    chol_solve_neon(L_pad, N, S_N, mu_cs, v_raw);
     double sum_uL = 0.0, sum_vL = 0.0, bL = 0.0;
     for (size_t i = 0; i < N; i++) {
         sum_uL += u_vec[i];
         sum_vL += v_vec[i];
         bL += v_raw[i];
     }
-    double cL = dot_neon(mu_buf, v_raw, N);
+    double cL = dot_neon(mu_cs, v_raw, N);
     if (!(sum_uL > 1e-15) || !(fabs(sum_vL) > 1e-15)) return 11;
     for (size_t i = 0; i < N; i++) {
         out_w_gmvp_lw[i] = u_vec[i] / sum_uL;
@@ -736,7 +807,7 @@ int main(int argc, char **argv) {
     }
     double aL = sum_uL;
     double DL = aL * cL - bL * bL;
-    if (!(DL > 1e-30)) return 11;
+    if (!(cL > 0.0) || !(DL > 1e-30) || !(DL > 1e-15 * aL * cL)) return 11;
 
     /* Black-Litterman Posterior */
     matvec_neon(Slw_pad, w_mkt, out_pi_bl, N, S_N);
@@ -745,7 +816,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < N; i++) {
         const double *Si = Slw_pad + i * S_N;
         for (size_t k = 0; k < K; k++) {
-            A_bl[i * K + k] = hdr.tau * dot_neon(Si, P + k * S_N, S_N);
+            A_bl[i * K + k] = hdr.tau * dot_neon(Si, P + k * S_N, N);
         }
     }
     for (size_t r = 0; r < K; r++) {
@@ -806,13 +877,15 @@ int main(int argc, char **argv) {
         if (mu_buf[i] > mu_max) { mu_max = mu_buf[i]; i_max = i; }
     }
     double r_max = r_min + 0.92 * (mu_max - r_min);
+    if (!(mu_max - r_min > 0.0)) return 13;
     double max_kkt_gap_fr = kkt_gap_gmvp_full;
 
     for (size_t m = 0; m < n_fr; m++) {
         double rt = r_min + (r_max - r_min) * ((double)m / (double)(n_fr - 1));
         out_fr_ret[m] = rt;
-        out_fr_vol_s[m] = sqrt((aS * rt * rt - 2.0 * bS * rt + cS) / DS);
-        out_fr_vol_lw[m] = sqrt((aL * rt * rt - 2.0 * bL * rt + cL) / DL);
+        double rh = (rt - mu_bar) * inv_mu_scale;
+        out_fr_vol_s[m] = sqrt((aS * rh * rh - 2.0 * bS * rh + cS) / DS);
+        out_fr_vol_lw[m] = sqrt((aL * rh * rh - 2.0 * bL * rh + cL) / DL);
     }
     memcpy(out_fr_w_lo, w_tmp, N * sizeof(double));
     matvec_neon(Slw_pad, w_tmp, sc.g, N, S_N);
@@ -821,7 +894,9 @@ int main(int argc, char **argv) {
     double r_prev = r_min;
     for (size_t m = 1; m < n_fr; m++) {
         double rt = out_fr_ret[m];
-        double theta = (rt - r_prev) / (mu_max - r_prev);
+        double denom = mu_max - r_prev;
+        if (!(denom > 0.0)) return 13;
+        double theta = (rt - r_prev) / denom;
         double omt = 1.0 - theta;
         for (size_t i = 0; i < N; i++) w_tmp[i] *= omt;
         w_tmp[i_max] += theta;
@@ -870,10 +945,10 @@ int main(int argc, char **argv) {
         size_t oos_off = w_idx * step;
         for (size_t s = 0; s < step; s++) {
             const double *Rt = R + (t_start + T_win + s) * S_N;
-            out_oos_ret[0 * n_oos + oos_off + s] = dot_neon(Rt, w_ew, S_N);
-            out_oos_ret[1 * n_oos + oos_off + s] = dot_neon(Rt, w_s_buf, S_N);
-            out_oos_ret[2 * n_oos + oos_off + s] = dot_neon(Rt, w_l_buf, S_N);
-            out_oos_ret[3 * n_oos + oos_off + s] = dot_neon(Rt, w_lo_buf, S_N);
+            out_oos_ret[0 * n_oos + oos_off + s] = dot_neon(Rt, w_ew, N);
+            out_oos_ret[1 * n_oos + oos_off + s] = dot_neon(Rt, w_s_buf, N);
+            out_oos_ret[2 * n_oos + oos_off + s] = dot_neon(Rt, w_l_buf, N);
+            out_oos_ret[3 * n_oos + oos_off + s] = dot_neon(Rt, w_lo_buf, N);
         }
     }
 
@@ -893,6 +968,7 @@ int main(int argc, char **argv) {
         double std_d = sqrt(sse / (double)(n_oos - 1));
         double ann_mean = 252.0 * mean_d;
         double ann_vol = sqrt(252.0) * std_d;
+        if (!(ann_vol > 1e-15)) return 14;
         double ann_sharpe = (ann_mean - 252.0 * hdr.rf_daily) / ann_vol;
         out_oos_sum[k * 4 + 0] = ann_mean;
         out_oos_sum[k * 4 + 1] = ann_vol;

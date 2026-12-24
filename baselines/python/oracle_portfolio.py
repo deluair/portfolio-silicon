@@ -1,10 +1,11 @@
-"""Independent Python oracle for portfolio-silicon using scikit-learn & SciPy.
+"""Python reference oracles for portfolio-silicon using scikit-learn & SciPy.
 
 Uses:
-  - sklearn.covariance.LedoitWolf (exact Ledoit & Wolf 2004 scaled-identity shrinkage)
-  - scipy.linalg.cho_factor / cho_solve (unconstrained Markowitz & Black-Litterman)
-  - scipy.optimize.minimize (SLSQP) + independent exact KKT active-set verification
-    for long-only no-short-sale simplex QP and efficient frontier.
+  - sklearn.covariance.LedoitWolf (independent Ledoit & Wolf 2004 shrinkage oracle)
+  - scipy.linalg.cho_factor / cho_solve (independent unconstrained Markowitz & BL oracle)
+  - scipy.optimize.minimize (SLSQP) as an independent QP solver
+  - Same-algorithm Python/SciPy Cholesky active-set reference port for like-for-like
+    timing and bit-level algorithmic parity against the native active-set kernels.
 """
 
 from __future__ import annotations
@@ -167,7 +168,7 @@ def solve_lo_frontier_scipy(
 
 
 def solve_lo_gmvp_active_set(Sigma: np.ndarray, tol: float = 1e-13) -> tuple[np.ndarray, float]:
-    """Independent exact KKT Active-Set Cholesky solver for LO-GMVP (<1e-14 KKT gap)."""
+    """Same-algorithm Python/SciPy Cholesky active-set reference port for LO-GMVP."""
     N = Sigma.shape[0]
     w = np.full(N, 1.0 / N, dtype=np.float64)
     g = Sigma @ w
@@ -228,13 +229,27 @@ def solve_lo_gmvp_active_set(Sigma: np.ndarray, tol: float = 1e-13) -> tuple[np.
 def solve_lo_frontier_active_set(
     Sigma: np.ndarray, mu: np.ndarray, r_target: float, w_init: np.ndarray, tol: float = 1e-13
 ) -> tuple[np.ndarray, float]:
-    """Exact Active-Set Cholesky solver for 2-equality LO frontier QP (<1e-14 KKT gap)."""
+    """Same-algorithm Python/SciPy Cholesky active-set reference port for 2-equality LO frontier QP.
+
+    Centers and scales the return constraint around r_target to prevent determinant
+    cancellation when asset expected returns are nearly equal, then independently
+    verifies budget, target-return, nonnegativity, and KKT optimality conditions.
+    """
     w = w_init.copy()
     active = w > 1e-14
+    lam1 = 0.0
+    lam2_hat = 0.0
+    s_cur = 1.0
     for _ in range(200):
         idx = np.where(active)[0]
+        if len(idx) < 2:
+            raise RuntimeError("Degenerate active set (< 2 assets) in frontier QP")
         sub = Sigma[np.ix_(idx, idx)]
-        mu_a = mu[idx]
+        mu_diff_a = mu[idx] - r_target
+        s_a = float(np.max(np.abs(mu_diff_a)))
+        if not (s_a > 0.0):
+            raise RuntimeError("Zero return dispersion on active set in frontier QP")
+        mu_a = mu_diff_a / s_a
         c_fac, low = cho_factor(sub)
         u = cho_solve((c_fac, low), np.ones(len(idx)))
         v = cho_solve((c_fac, low), mu_a)
@@ -242,17 +257,20 @@ def solve_lo_frontier_active_set(
         b = float(np.sum(v))
         c = float(mu_a @ v)
         D = a * c - b * b
-        if D <= 1e-30:
+        if not (a > 1e-15 and c > 0.0 and D > 1e-30 and D > 1e-15 * a * c):
             raise RuntimeError("Degenerate active set in frontier QP")
-        lam1 = (c - b * r_target) / D
-        lam2 = (a * r_target - b) / D
-        w_star = lam1 * u + lam2 * v
+        lam1 = c / D
+        lam2_hat = -b / D
+        s_cur = s_a
+        w_star = lam1 * u + lam2_hat * v
         if np.min(w_star) < -1e-14:
             w_cur = w[idx]
             neg = w_star < 0.0
             ratios = np.where(neg, w_cur / (w_cur - w_star), np.inf)
             k_drop = int(np.argmin(ratios))
             theta = float(ratios[k_drop])
+            if not (0.0 <= theta <= 1.0 + 1e-12):
+                raise RuntimeError("Invalid step length in frontier QP")
             w[:] = 0.0
             w[idx] = np.maximum(w_cur + theta * (w_star - w_cur), 0.0)
             active[idx[k_drop]] = False
@@ -261,7 +279,7 @@ def solve_lo_frontier_active_set(
         w[:] = 0.0
         w[idx] = np.maximum(w_star, 0.0)
         g = Sigma @ w
-        s = g - lam1 - lam2 * mu
+        s = g - lam1 - lam2_hat * ((mu - r_target) / s_cur)
         inactive = np.where(~active)[0]
         if len(inactive) == 0:
             break
@@ -272,8 +290,23 @@ def solve_lo_frontier_active_set(
             break
     g = Sigma @ w
     idx = np.where(active)[0]
-    s = g - lam1 - lam2 * mu
+    s = g - lam1 - lam2_hat * ((mu - r_target) / s_cur)
     gap = float(max(0.0, -np.min(s), np.max(np.abs(s[idx]))))
+    w_sum_err = abs(float(np.sum(w)) - 1.0)
+    ret_diff = abs(float(np.sum((mu - r_target) * w)))
+    s_global = float(np.max(np.abs(mu - r_target)))
+    if not (
+        np.all(w >= 0.0)
+        and w_sum_err < 1e-10
+        and ret_diff < 1e-10
+        and s_global > 0.0
+        and ret_diff < 1e-10 * s_global
+        and gap < 1e-10
+    ):
+        raise RuntimeError(
+            f"Frontier QP failed KKT/primal certification: gap={gap:.2e}, "
+            f"sum_err={w_sum_err:.2e}, ret_err={ret_diff:.2e}"
+        )
     return w, gap
 
 
@@ -303,17 +336,23 @@ def run_oracle(inp: dict, use_scipy_qp: bool = True) -> dict:
     mu_lw_full = float(np.trace(S_full) / N)
 
     ones = np.ones(N, dtype=np.float64)
+    mu_bar = float(np.mean(mu_full))
+    mu_scale = float(np.max(np.abs(mu_full - mu_bar)))
+    if not (mu_scale > 1e-15):
+        raise RuntimeError("Degenerate expected returns: zero dispersion across assets")
+    mu_cs = (mu_full - mu_bar) / mu_scale
+
     cS = cho_factor(S_full)
     uS = cho_solve(cS, ones)
     vS = cho_solve(cS, mu_full - rf)
-    vS_raw = cho_solve(cS, mu_full)
+    vS_cs = cho_solve(cS, mu_cs)
     w_gmvp_sample = uS / np.sum(uS)
     w_tan_sample = vS / np.sum(vS)
 
     cLW = cho_factor(Sigma_LW_full)
     uLW = cho_solve(cLW, ones)
     vLW = cho_solve(cLW, mu_full - rf)
-    vLW_raw = cho_solve(cLW, mu_full)
+    vLW_cs = cho_solve(cLW, mu_cs)
     w_gmvp_lw = uLW / np.sum(uLW)
     w_tan_lw = vLW / np.sum(vLW)
 
@@ -341,14 +380,17 @@ def run_oracle(inp: dict, use_scipy_qp: bool = True) -> dict:
     r_max = r_min + 0.92 * (float(mu_full[i_max]) - r_min)
     frontier_ret = np.linspace(r_min, r_max, n_frontier, dtype=np.float64)
 
-    # Analytical unconstrained frontiers
-    aS, bS, cS_val = float(np.sum(uS)), float(np.sum(vS_raw)), float(mu_full @ vS_raw)
+    # Analytical unconstrained frontiers (centered & scaled to avoid cancellation)
+    aS, bS, cS_val = float(np.sum(uS)), float(np.sum(vS_cs)), float(mu_cs @ vS_cs)
     DS = aS * cS_val - bS * bS
-    aL, bL, cL_val = float(np.sum(uLW)), float(np.sum(vLW_raw)), float(mu_full @ vLW_raw)
+    aL, bL, cL_val = float(np.sum(uLW)), float(np.sum(vLW_cs)), float(mu_cs @ vLW_cs)
     DL = aL * cL_val - bL * bL
+    if not (DS > 1e-30 and DS > 1e-15 * aS * cS_val and DL > 1e-30 and DL > 1e-15 * aL * cL_val):
+        raise RuntimeError("Degenerate unconstrained Markowitz frontier")
 
-    frontier_vol_sample = np.sqrt((aS * frontier_ret**2 - 2.0 * bS * frontier_ret + cS_val) / DS)
-    frontier_vol_lw = np.sqrt((aL * frontier_ret**2 - 2.0 * bL * frontier_ret + cL_val) / DL)
+    r_hat = (frontier_ret - mu_bar) / mu_scale
+    frontier_vol_sample = np.sqrt((aS * r_hat**2 - 2.0 * bS * r_hat + cS_val) / DS)
+    frontier_vol_lw = np.sqrt((aL * r_hat**2 - 2.0 * bL * r_hat + cL_val) / DL)
 
     frontier_vol_lo_lw = np.zeros(n_frontier, dtype=np.float64)
     frontier_w_lo_lw = np.zeros((n_frontier, N), dtype=np.float64)
@@ -376,6 +418,8 @@ def run_oracle(inp: dict, use_scipy_qp: bool = True) -> dict:
     # Part B: Rolling 309-window OOS backtest
     n_windows = (T - T_win) // step
     n_oos = n_windows * step
+    if n_oos < 2:
+        raise ValueError(f"Need at least 2 OOS observations for sample std, got {n_oos}")
     rolling_delta = np.zeros(n_windows, dtype=np.float64)
     rolling_kkt_gap = np.zeros(n_windows, dtype=np.float64)
     oos_ret = np.zeros((4, n_oos), dtype=np.float64)
@@ -414,6 +458,8 @@ def run_oracle(inp: dict, use_scipy_qp: bool = True) -> dict:
         std_d = float(np.std(rk, ddof=1))
         ann_mean = 252.0 * mean_d
         ann_vol = np.sqrt(252.0) * std_d
+        if not (ann_vol > 1e-15):
+            raise ValueError(f"Degenerate zero-volatility OOS series for strategy {k}")
         ann_sharpe = (ann_mean - 252.0 * rf) / ann_vol
         wealth = float(np.prod(1.0 + rk))
         oos_summary[k] = [ann_mean, ann_vol, ann_sharpe, wealth]

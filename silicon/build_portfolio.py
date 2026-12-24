@@ -12,7 +12,9 @@ Computes in one native ARM64+NEON run:
   3. Black-Litterman (1992) posterior expected returns, covariance & weights.
   4. Exact No-Short-Sale Simplex QP (Long-Only GMVP & 25-point Efficient
      Frontier) via NEON pairwise SMO warm-up + exact Active-Set Cholesky
-     KKT polish (KKT gap < 1e-12).
+     KKT polish (runtime primal & dual KKT guard < 1e-10; achieves < 1e-19
+     on FF49; absolute tolerances calibrated to daily return scale alongside
+     a 1e-15 Cholesky pivot floor).
   5. Monthly rolling-window out-of-sample backtest across 309 windows
      (T_win=252, step=21) comparing Equal-Weight, GMVP-Sample, GMVP-LW,
      and Long-Only-LW.
@@ -103,6 +105,8 @@ CTX_O_ROLL_D = 456
 CTX_O_ROLL_G = 464
 CTX_O_OOS_R = 472
 CTX_O_OOS_SUM = 480
+CTX_MUBAR = 488
+CTX_MUSCALE = 496
 
 # Fixed scratch buffer offsets from X19 (all 64-byte aligned, N <= 128, K <= 16)
 SCR_MU = 0x001000
@@ -134,6 +138,7 @@ SCR_BL_B = 0x007400
 SCR_BL_LB = 0x007C00
 SCR_BL_A = 0x008400
 SCR_BL_BY = 0x00C400
+SCR_MU_CS = 0x010400
 SCR_S_PAD = 0x020000
 SCR_SLW_PAD = 0x040000
 SCR_L_PAD = 0x060000
@@ -450,14 +455,32 @@ def emit_cov_and_lw_neon(asm: Arm64Asm) -> None:
     asm.ldr(23, 19, CTX_STRIDE)  # stride_N (even)
     asm.lsl_imm(24, 23, 3)  # row_bytes = stride_N * 8
 
-    # 1. Zero SCR_MU[0..stride_N-1] and SCR_S_PAD[0..N*stride_N-1]
+    # 1. Zero SCR_MU[0..stride_N-1], SCR_X0..X3 padding tails, and SCR_S_PAD[0..N*stride_N-1]
     _ptr_from_ctx(asm, 25, SCR_MU)
     _zero_qwords(asm, 25, 23, 9, 10, "mu")
     _ptr_from_ctx(asm, 26, SCR_S_PAD)
     asm.mul(11, 22, 23)
     _zero_qwords(asm, 26, 11, 9, 10, "spad")
 
-    # 2. Mean pass: accumulate R[t, :] into SCR_MU via NEON fadd_2d
+    # Zero SCR_X0..SCR_X3 padding lanes [N..stride_N-1] so padding never enters outer product
+    _ptr_from_ctx(asm, 28, SCR_X0)
+    asm.eor_v16b(0, 0, 0)
+    asm.mov(9, 22)
+    asm.label("_cov_zx_pad")
+    asm.cmp(9, 23)
+    asm.b_cond("hs", "_cov_mean_init")
+    asm.add_imm(10, 28, 1024)
+    asm.add_imm(11, 28, 2048)
+    asm.add_imm(12, 28, 3072)
+    asm.str_d_reg_lsl3(0, 28, 9)
+    asm.str_d_reg_lsl3(0, 10, 9)
+    asm.str_d_reg_lsl3(0, 11, 9)
+    asm.str_d_reg_lsl3(0, 12, 9)
+    asm.add_imm(9, 9, 1)
+    asm.b("_cov_zx_pad")
+
+    # 2. Mean pass: accumulate R[t, 0..N-1] into SCR_MU (strictly excludes padding cols N..stride_N-1)
+    asm.label("_cov_mean_init")
     asm.movz(9, 0)  # t = 0
     asm.mov(10, 20)  # Rt = R_base
     asm.label("_cov_mean_t")
@@ -465,15 +488,22 @@ def emit_cov_and_lw_neon(asm: Arm64Asm) -> None:
     asm.b_cond("hs", "_cov_mean_scale")
     asm.mov(11, 25)  # mu_p
     asm.mov(12, 10)  # Rt_p
-    asm.mov(13, 23)  # rem = stride_N
+    asm.mov(13, 22)  # rem = N (not stride_N!)
     asm.label("_cov_mean_j")
-    asm.cbz(13, "_cov_mean_next")
+    asm.cmp_imm(13, 2)
+    asm.b_cond("lo", "_cov_mean_j1")
     asm.ldr_q(0, 11, 0)
     asm.ldr_q_post(1, 12, 16)
     asm.fadd_2d(0, 0, 1)
     asm.str_q_post(0, 11, 16)
     asm.sub_imm(13, 13, 2)
     asm.b("_cov_mean_j")
+    asm.label("_cov_mean_j1")
+    asm.cbz(13, "_cov_mean_next")
+    asm.ldr_d(0, 11, 0)
+    asm.ldr_d(1, 12, 0)
+    asm.fadd_d(0, 0, 1)
+    asm.str_d(0, 11, 0)
     asm.label("_cov_mean_next")
     asm.add(10, 10, 24)
     asm.add_imm(9, 9, 1)
@@ -526,7 +556,7 @@ def emit_cov_and_lw_neon(asm: Arm64Asm) -> None:
     asm.add_imm(6, 28, 2048)  # X2
     asm.add_imm(7, 28, 3072)  # X3
     asm.mov(10, 25)  # mu
-    asm.mov(11, 23)  # rem = stride_N
+    asm.mov(11, 22)  # rem = N (excludes padding cols N..stride_N-1)
 
     asm.eor_v16b(11, 11, 11)  # vn0
     asm.eor_v16b(12, 12, 12)  # vn1
@@ -534,7 +564,8 @@ def emit_cov_and_lw_neon(asm: Arm64Asm) -> None:
     asm.eor_v16b(14, 14, 14)  # vn3
 
     asm.label("_cov_c4_j")
-    asm.cbz(11, "_cov_c4_norms")
+    asm.cmp_imm(11, 2)
+    asm.b_cond("lo", "_cov_c4_tail")
     asm.ldr_q_post(0, 10, 16)  # vm = mu[j..j+1]
     asm.ldr_q_post(1, 0, 16)
     asm.ldr_q_post(2, 1, 16)
@@ -555,11 +586,31 @@ def emit_cov_and_lw_neon(asm: Arm64Asm) -> None:
     asm.sub_imm(11, 11, 2)
     asm.b("_cov_c4_j")
 
-    asm.label("_cov_c4_norms")
+    asm.label("_cov_c4_tail")
     asm.faddp_d(11, 11)
     asm.faddp_d(12, 12)
     asm.faddp_d(13, 13)
     asm.faddp_d(14, 14)
+    asm.cbz(11, "_cov_c4_norms")
+    asm.ldr_d(0, 10, 0)
+    asm.ldr_d(1, 0, 0)
+    asm.ldr_d(2, 1, 0)
+    asm.ldr_d(3, 2, 0)
+    asm.ldr_d(4, 3, 0)
+    asm.fsub_d(1, 1, 0)
+    asm.fsub_d(2, 2, 0)
+    asm.fsub_d(3, 3, 0)
+    asm.fsub_d(4, 4, 0)
+    asm.str_d(1, 4, 0)
+    asm.str_d(2, 5, 0)
+    asm.str_d(3, 6, 0)
+    asm.str_d(4, 7, 0)
+    asm.fmadd_d(11, 1, 1, 11)
+    asm.fmadd_d(12, 2, 2, 12)
+    asm.fmadd_d(13, 3, 3, 13)
+    asm.fmadd_d(14, 4, 4, 14)
+
+    asm.label("_cov_c4_norms")
     asm.fmadd_d(15, 11, 11, 15)
     asm.fmadd_d(15, 12, 12, 15)
     asm.fmadd_d(15, 13, 13, 15)
@@ -648,10 +699,11 @@ def emit_cov_and_lw_neon(asm: Arm64Asm) -> None:
     asm.add(0, 20, 9)  # R0
     asm.mov(4, 28)  # X0
     asm.mov(10, 25)  # mu
-    asm.mov(11, 23)  # rem
+    asm.mov(11, 22)  # rem = N (excludes padding cols)
     asm.eor_v16b(11, 11, 11)
     asm.label("_cov_c1_j")
-    asm.cbz(11, "_cov_c1_norm")
+    asm.cmp_imm(11, 2)
+    asm.b_cond("lo", "_cov_c1_tail")
     asm.ldr_q_post(0, 10, 16)
     asm.ldr_q_post(1, 0, 16)
     asm.fsub_2d(1, 1, 0)
@@ -659,8 +711,15 @@ def emit_cov_and_lw_neon(asm: Arm64Asm) -> None:
     asm.fmla_2d(11, 1, 1)
     asm.sub_imm(11, 11, 2)
     asm.b("_cov_c1_j")
-    asm.label("_cov_c1_norm")
+    asm.label("_cov_c1_tail")
     asm.faddp_d(11, 11)
+    asm.cbz(11, "_cov_c1_norm")
+    asm.ldr_d(0, 10, 0)
+    asm.ldr_d(1, 0, 0)
+    asm.fsub_d(1, 1, 0)
+    asm.str_d(1, 4, 0)
+    asm.fmadd_d(11, 1, 1, 11)
+    asm.label("_cov_c1_norm")
     asm.fmadd_d(15, 11, 11, 15)
 
     asm.movz(9, 0)
@@ -1232,7 +1291,7 @@ def emit_solve_lo_gmvp_neon(asm: Arm64Asm) -> None:
     asm.add_imm(28, 28, 1)
     asm.b("_gmvp_as_loop")
 
-    # Compute exact KKT gap = max(0, w^T g - min_k g_k) and guard < 1e-10
+    # Compute exact KKT gap = max(0, w^T g - min_k g_k) and verify w>=0, |sum(w)-1|<1e-10, gap<1e-10
     asm.label("_gmvp_final_gap")
     asm.mov(0, 20)
     asm.mov(1, 21)
@@ -1246,20 +1305,34 @@ def emit_solve_lo_gmvp_neon(asm: Arm64Asm) -> None:
     asm.bl("_dot_neon")  # d0 = wg
 
     asm.ldr_d(1, 25, 0)  # gmin = g[0]
-    asm.movz(9, 1)
+    asm.eor_v16b(4, 4, 4)  # w_sum = 0.0
+    asm.movz(9, 0)
     asm.label("_gmvp_gmin_loop")
     asm.cmp(9, 22)
     asm.b_cond("hs", "_gmvp_gap_chk")
+    asm.ldr_d_reg_lsl3(5, 21, 9)  # w[k]
+    asm.fcmp_d_zero(5)
+    asm.b_cond("ge", "_gmvp_wk_ok")
+    emit_exit(asm, 12)
+    asm.label("_gmvp_wk_ok")
+    asm.fadd_d(4, 4, 5)
     asm.ldr_d_reg_lsl3(2, 25, 9)
     asm.fmin_d(1, 1, 2)  # NaN-propagating!
     asm.add_imm(9, 9, 1)
     asm.b("_gmvp_gmin_loop")
 
     asm.label("_gmvp_gap_chk")
+    asm.ldr_d_lit(3, "c_kkt_guard")
+    asm.ldr_d_lit(6, "c_one")
+    asm.fsub_d(4, 4, 6)
+    asm.fabs_d(4, 4)
+    asm.fcmp_d(4, 3)
+    asm.b_cond("mi", "_gmvp_wsum_ok")
+    emit_exit(asm, 12)
+    asm.label("_gmvp_wsum_ok")
     asm.fsub_d(0, 0, 1)  # gap = wg - gmin
     asm.eor_v16b(2, 2, 2)
     asm.fmax_d(0, 0, 2)  # NaN-propagating clamp >= 0
-    asm.ldr_d_lit(3, "c_kkt_guard")
     asm.fcmp_d(0, 3)
     asm.b_cond("mi", "_gmvp_ret_ok")  # ordered < 1e-10 (false on NaN!)
     emit_exit(asm, 12)
@@ -1278,7 +1351,9 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     """_solve_lo_frontier_neon(x0=Sigma, x1=mu, x2=w_inout, d0=r_target) -> d0=kkt_gap.
 
     Exact Active-Set Cholesky QP for 2 equality constraints (1'w=1, mu'w=r_target, w>=0).
-    Guards m>=2, D>1e-30 (ordered b.gt), and final KKT gap < 1e-10 (ordered b.mi) -> exit 13.
+    Centers and scales the return constraint around r_target to prevent determinant
+    cancellation for nearly equal expected returns, and independently certifies budget,
+    target return (absolute & scaled), nonnegativity, and dual KKT gap < 1e-10 -> exit 13.
     """
     asm.label("_solve_lo_frontier_neon")
     asm.stp_pre(FP, LR, SP, -16)
@@ -1287,12 +1362,14 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     asm.stp_pre(24, 25, SP, -16)
     asm.stp_pre(26, 27, SP, -16)
     asm.stp_pre(28, 29, SP, -16)
-    asm.sub_imm(SP, SP, 32)  # [SP+0]=r_target, [SP+8]=lam1, [SP+16]=lam2
+    asm.sub_imm(SP, SP, 48)  # [SP+0]=r_target, [SP+8]=lam1, [SP+16]=lam2_hat, [SP+24]=s_cur
 
     asm.str_d(0, SP, 0)  # save r_target
     asm.eor_v16b(1, 1, 1)
     asm.str_d(1, SP, 8)
     asm.str_d(1, SP, 16)
+    asm.ldr_d_lit(2, "c_one")
+    asm.str_d(2, SP, 24)
 
     asm.mov(20, 0)  # Sigma
     asm.mov(21, 1)  # mu
@@ -1355,10 +1432,34 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     emit_exit(asm, 13)
 
     asm.label("_fr_fill_sub")
+    # Compute active-set return dispersion s_a = max_{r} |mu[idx[r]] - r_target|
+    asm.ldr_d(6, SP, 0)  # r_target
+    asm.eor_v16b(7, 7, 7)  # s_a = 0.0
+    asm.movz(9, 0)
+    asm.label("_fr_sa_loop")
+    asm.cmp(9, 29)
+    asm.b_cond("hs", "_fr_sa_chk")
+    asm.ldr_reg_lsl3(10, 27, 9)  # ir
+    asm.ldr_d_reg_lsl3(1, 21, 10)  # mu[ir]
+    asm.fsub_d(1, 1, 6)
+    asm.fabs_d(1, 1)
+    asm.fmax_d(7, 7, 1)
+    asm.add_imm(9, 9, 1)
+    asm.b("_fr_sa_loop")
+
+    asm.label("_fr_sa_chk")
+    asm.fcmp_d_zero(7)
+    asm.b_cond("gt", "_fr_sa_ok")
+    emit_exit(asm, 13)
+
+    asm.label("_fr_sa_ok")
+    asm.str_d(7, SP, 24)  # s_cur = s_a
+    asm.ldr_d_lit(0, "c_one")
+    asm.fdiv_d(4, 0, 7)  # inv_sa = 1.0 / s_a
+
     _ptr_from_ctx(asm, 14, SCR_SUBA)
     _ptr_from_ctx(asm, 15, SCR_QP_ONES)
     _ptr_from_ctx(asm, 8, SCR_QP_MUA)
-    asm.ldr_d_lit(0, "c_one")
     asm.movz(9, 0)  # r
     asm.label("_fr_fill_r")
     asm.cmp(9, 29)
@@ -1366,6 +1467,8 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     asm.str_d_reg_lsl3(0, 15, 9)
     asm.ldr_reg_lsl3(10, 27, 9)  # ir
     asm.ldr_d_reg_lsl3(1, 21, 10)  # mu[ir]
+    asm.fsub_d(1, 1, 6)
+    asm.fmul_d(1, 1, 4)  # (mu[ir] - r_target) / s_a
     asm.str_d_reg_lsl3(1, 8, 9)
     asm.mul(10, 10, 25)
     asm.add(10, 20, 10)  # Sigma[ir, :]
@@ -1427,22 +1530,34 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     asm.b("_fr_abc")
 
     asm.label("_fr_comp_lam")
-    asm.fmul_d(3, 0, 2)
+    # Guard a > 1e-15, c > 0, D > 1e-30, and D > 1e-15 * a * c
+    asm.ldr_d_lit(4, "c_eps_chol")
+    asm.fcmp_d(0, 4)
+    asm.b_cond("gt", "_fr_a_ok")
+    emit_exit(asm, 13)
+    asm.label("_fr_a_ok")
+    asm.fcmp_d_zero(2)
+    asm.b_cond("gt", "_fr_c_ok")
+    emit_exit(asm, 13)
+    asm.label("_fr_c_ok")
+    asm.fmul_d(3, 0, 2)  # a * c
+    asm.fmul_d(7, 3, 4)  # 1e-15 * a * c
     asm.fmsub_d(3, 1, 1, 3)  # D = a*c - b*b
     asm.ldr_d_lit(4, "c_eps_det")
     asm.fcmp_d(3, 4)
+    asm.b_cond("gt", "_fr_det_abs_ok")
+    emit_exit(asm, 13)
+    asm.label("_fr_det_abs_ok")
+    asm.fcmp_d(3, 7)
     asm.b_cond("gt", "_fr_det_ok")
     emit_exit(asm, 13)
 
     asm.label("_fr_det_ok")
-    asm.ldr_d(4, SP, 0)  # r_target
-    # lam1 = (c - b * r_target) / D
-    asm.fmsub_d(5, 1, 4, 2)
-    asm.fdiv_d(5, 5, 3)
-    # lam2 = (a * r_target - b) / D
-    asm.fmul_d(6, 0, 4)
-    asm.fsub_d(6, 6, 1)
-    asm.fdiv_d(6, 6, 3)
+    # Centered-scaled system: a*lam1 + b*lam2_hat = 1, b*lam1 + c*lam2_hat = 0
+    # => lam1 = c / D, lam2_hat = -b / D
+    asm.fdiv_d(5, 2, 3)  # lam1
+    asm.fneg_d(6, 1)
+    asm.fdiv_d(6, 6, 3)  # lam2_hat
     asm.str_d(5, SP, 8)
     asm.str_d(6, SP, 16)
 
@@ -1490,6 +1605,16 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     asm.b("_fr_fdrop")
 
     asm.label("_fr_adrop")
+    # Guard 0.0 <= best_theta < 1.0 + 1e-12 (rejects NaN and out-of-range ratios)
+    asm.fcmp_d_zero(4)
+    asm.b_cond("ge", "_fr_th_ge0")
+    emit_exit(asm, 13)
+    asm.label("_fr_th_ge0")
+    asm.ldr_d_lit(1, "c_one_p1e12")
+    asm.fcmp_d(4, 1)
+    asm.b_cond("mi", "_fr_th_ok")
+    emit_exit(asm, 13)
+    asm.label("_fr_th_ok")
     asm.eor_v16b(7, 7, 7)
     asm.movz(9, 0)
     asm.label("_fr_udrop")
@@ -1536,8 +1661,12 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     asm.bl("_matvec_neon")
 
     _ptr_from_ctx(asm, 14, SCR_G)
+    asm.ldr_d(4, SP, 0)  # r_target
     asm.ldr_d(5, SP, 8)  # lam1
-    asm.ldr_d(6, SP, 16)  # lam2
+    asm.ldr_d(6, SP, 16)  # lam2_hat
+    asm.ldr_d_lit(0, "c_one")
+    asm.ldr_d(7, SP, 24)  # s_cur
+    asm.fdiv_d(7, 0, 7)  # inv_scur
     asm.ldr_d(1, 19, CTX_QPTOL)
     asm.fneg_d(1, 1)  # s_add = -tol
     asm.movz(10, 0)  # found = 0
@@ -1551,7 +1680,9 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     asm.ldr_d_reg_lsl3(2, 14, 9)  # g[k]
     asm.fsub_d(2, 2, 5)  # g[k] - lam1
     asm.ldr_d_reg_lsl3(3, 21, 9)  # mu[k]
-    asm.fmsub_d(2, 6, 3, 2)  # sk = g[k] - lam1 - lam2*mu[k]
+    asm.fsub_d(3, 3, 4)  # mu[k] - r_target
+    asm.fmul_d(3, 3, 7)  # (mu[k] - r_target) / s_cur
+    asm.fmsub_d(2, 6, 3, 2)  # sk = g[k] - lam1 - lam2_hat * ((mu[k] - r_target) / s_cur)
     asm.fcmp_d(2, 1)
     asm.b_cond("ge", "_fr_ds_next")
     asm.fmov_d(1, 2)
@@ -1568,7 +1699,7 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     asm.add_imm(28, 28, 1)
     asm.b("_fr_loop")
 
-    # Compute exact frontier reduced-cost KKT gap and guard < 1e-10
+    # Independently certify nonnegativity, budget, target return (abs & scaled), and KKT gap < 1e-10
     asm.label("_fr_final_gap")
     asm.mov(0, 20)
     asm.mov(1, 22)
@@ -1578,16 +1709,34 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     asm.bl("_matvec_neon")
 
     _ptr_from_ctx(asm, 14, SCR_G)
-    asm.ldr_d(5, SP, 8)
-    asm.ldr_d(6, SP, 16)
+    asm.ldr_d(4, SP, 0)  # r_target
+    asm.ldr_d(5, SP, 8)  # lam1
+    asm.ldr_d(6, SP, 16)  # lam2_hat
+    asm.ldr_d_lit(0, "c_one")
+    asm.ldr_d(7, SP, 24)  # s_cur
+    asm.fdiv_d(7, 0, 7)  # inv_scur
     asm.eor_v16b(0, 0, 0)  # gap = 0.0
+    asm.eor_v16b(16, 16, 16)  # w_sum = 0.0
+    asm.eor_v16b(17, 17, 17)  # ret_diff = 0.0
+    asm.eor_v16b(18, 18, 18)  # s_global = 0.0
     asm.movz(9, 0)
     asm.label("_fr_gap_loop")
     asm.cmp(9, 23)
     asm.b_cond("hs", "_fr_gap_chk")
-    asm.ldr_d_reg_lsl3(2, 14, 9)
+    asm.ldr_d_reg_lsl3(1, 22, 9)  # w[k]
+    asm.fcmp_d_zero(1)
+    asm.b_cond("ge", "_fr_wk_ok")
+    emit_exit(asm, 13)
+    asm.label("_fr_wk_ok")
+    asm.fadd_d(16, 16, 1)  # w_sum += w[k]
+    asm.ldr_d_reg_lsl3(3, 21, 9)  # mu[k]
+    asm.fsub_d(3, 3, 4)  # md = mu[k] - r_target
+    asm.fmadd_d(17, 3, 1, 17)  # ret_diff += md * w[k]
+    asm.fabs_d(19, 3)
+    asm.fmax_d(18, 18, 19)  # s_global = max(s_global, |md|)
+    asm.fmul_d(3, 3, 7)  # md / s_cur
+    asm.ldr_d_reg_lsl3(2, 14, 9)  # g[k]
     asm.fsub_d(2, 2, 5)
-    asm.ldr_d_reg_lsl3(3, 21, 9)
     asm.fmsub_d(2, 6, 3, 2)  # sk
     asm.ldrb_reg(12, 26, 9)
     asm.cbz(12, "_fr_gap_inact")
@@ -1604,11 +1753,32 @@ def emit_solve_lo_frontier_neon(asm: Arm64Asm) -> None:
     asm.label("_fr_gap_chk")
     asm.ldr_d_lit(3, "c_kkt_guard")
     asm.fcmp_d(0, 3)
+    asm.b_cond("mi", "_fr_chk_wsum")
+    emit_exit(asm, 13)
+    asm.label("_fr_chk_wsum")
+    asm.ldr_d_lit(1, "c_one")
+    asm.fsub_d(16, 16, 1)
+    asm.fabs_d(16, 16)
+    asm.fcmp_d(16, 3)
+    asm.b_cond("mi", "_fr_chk_ret1")
+    emit_exit(asm, 13)
+    asm.label("_fr_chk_ret1")
+    asm.fabs_d(17, 17)
+    asm.fcmp_d(17, 3)
+    asm.b_cond("mi", "_fr_chk_ret2")
+    emit_exit(asm, 13)
+    asm.label("_fr_chk_ret2")
+    asm.fcmp_d_zero(18)
+    asm.b_cond("gt", "_fr_chk_ret3")
+    emit_exit(asm, 13)
+    asm.label("_fr_chk_ret3")
+    asm.fmul_d(19, 3, 18)
+    asm.fcmp_d(17, 19)
     asm.b_cond("mi", "_fr_ret_ok")
     emit_exit(asm, 13)
 
     asm.label("_fr_ret_ok")
-    asm.add_imm(SP, SP, 32)
+    asm.add_imm(SP, SP, 48)
     asm.ldp_post(28, 29, SP, 16)
     asm.ldp_post(26, 27, SP, 16)
     asm.ldp_post(24, 25, SP, 16)
@@ -1680,6 +1850,7 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
 
     # Constants in rodata
     asm.add_f64_const("c_one", 1.0)
+    asm.add_f64_const("c_one_p1e12", 1.0 + 1e-12)
     asm.add_f64_const("c_half", 0.5)
     asm.add_f64_const("c_two", 2.0)
     asm.add_f64_const("c_252", 252.0)
@@ -1862,6 +2033,10 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     asm.sub(9, 0, 2)
     asm.udiv(10, 9, 3)  # n_windows
     asm.mul(11, 10, 3)  # n_oos
+    asm.cmp_imm(11, 2)
+    asm.b_cond("hs", "_noos_ok")
+    emit_exit(asm, 3)
+    asm.label("_noos_ok")
 
     # out_doubles = 9*N + 3*N*N + 4*n_fr + n_fr*N + 2*n_windows + 4*n_oos + 16
     asm.movz(12, 9)
@@ -2033,19 +2208,57 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(3, 19, CTX_STRIDE)
     asm.bl("_copy_mat_unpad")
 
-    # rhs_N[i] = mu_full[i] - rf_daily
+    # rhs_N[i] = mu_full[i] - rf_daily, plus centered & scaled mu_cs for unconstrained frontier
     _ptr_from_ctx(asm, 10, SCR_MU)
     _ptr_from_ctx(asm, 11, SCR_RHS)
     asm.ldr_d(0, 19, CTX_RF)
+    asm.eor_v16b(2, 2, 2)  # sum_mu
     asm.movz(9, 0)
     asm.label("_mk_rhs")
     asm.cmp(9, 20)
-    asm.b_cond("hs", "_unc_sample")
+    asm.b_cond("hs", "_mk_mucs")
     asm.ldr_d_reg_lsl3(1, 10, 9)
+    asm.fadd_d(2, 2, 1)
     asm.fsub_d(1, 1, 0)
     asm.str_d_reg_lsl3(1, 11, 9)
     asm.add_imm(9, 9, 1)
     asm.b("_mk_rhs")
+
+    asm.label("_mk_mucs")
+    asm.ucvtf_d_x(3, 20)
+    asm.fdiv_d(2, 2, 3)  # mu_bar
+    asm.str_d(2, 19, CTX_MUBAR)
+    asm.eor_v16b(3, 3, 3)  # mu_scale = 0.0
+    asm.movz(9, 0)
+    asm.label("_mk_muscale")
+    asm.cmp(9, 20)
+    asm.b_cond("hs", "_mk_muscale_chk")
+    asm.ldr_d_reg_lsl3(1, 10, 9)
+    asm.fsub_d(1, 1, 2)
+    asm.fabs_d(1, 1)
+    asm.fmax_d(3, 3, 1)
+    asm.add_imm(9, 9, 1)
+    asm.b("_mk_muscale")
+    asm.label("_mk_muscale_chk")
+    asm.ldr_d_lit(4, "c_eps_chol")
+    asm.fcmp_d(3, 4)
+    asm.b_cond("gt", "_mk_muscale_ok")
+    emit_exit(asm, 11)
+    asm.label("_mk_muscale_ok")
+    asm.str_d(3, 19, CTX_MUSCALE)
+    asm.ldr_d_lit(4, "c_one")
+    asm.fdiv_d(4, 4, 3)  # inv_mu_scale
+    _ptr_from_ctx(asm, 12, SCR_MU_CS)
+    asm.movz(9, 0)
+    asm.label("_mk_mucs_fill")
+    asm.cmp(9, 20)
+    asm.b_cond("hs", "_unc_sample")
+    asm.ldr_d_reg_lsl3(1, 10, 9)
+    asm.fsub_d(1, 1, 2)
+    asm.fmul_d(1, 1, 4)
+    asm.str_d_reg_lsl3(1, 12, 9)
+    asm.add_imm(9, 9, 1)
+    asm.b("_mk_mucs_fill")
 
     # Helper macro for unconstrained GMVP + Tangency + Markowitz (a,b,c,D)
     for tag, mat_off, w_gmvp_slot, w_tan_slot, a_slot, b_slot, c_slot, d_slot in [
@@ -2078,7 +2291,7 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
         _ptr_from_ctx(asm, 0, SCR_L_PAD)
         asm.mov(1, 20)
         asm.mov(2, 21)
-        _ptr_from_ctx(asm, 3, SCR_MU)
+        _ptr_from_ctx(asm, 3, SCR_MU_CS)
         _ptr_from_ctx(asm, 4, SCR_VRAW)
         asm.bl("_chol_solve_neon")
 
@@ -2107,7 +2320,7 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
         # Save sum_v on stack across _dot_neon
         asm.stp_pre(0, 1, SP, -16)  # dummy space
         asm.str_d(1, SP, 0)
-        _ptr_from_ctx(asm, 0, SCR_MU)
+        _ptr_from_ctx(asm, 0, SCR_MU_CS)
         _ptr_from_ctx(asm, 1, SCR_VRAW)
         asm.mov(2, 20)
         asm.bl("_dot_neon")  # d0 = c
@@ -2128,11 +2341,20 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
         asm.b_cond("gt", f"_unc_vok_{tag}")
         emit_exit(asm, 11)
         asm.label(f"_unc_vok_{tag}")
+        asm.fcmp_d_zero(3)
+        asm.b_cond("gt", f"_unc_cok_{tag}")
+        emit_exit(asm, 11)
+        asm.label(f"_unc_cok_{tag}")
 
-        asm.fmul_d(5, 0, 3)
+        asm.fmul_d(5, 0, 3)  # a*c
+        asm.fmul_d(7, 5, 4)  # 1e-15*a*c
         asm.fmsub_d(5, 2, 2, 5)  # D = a*c - b^2
         asm.ldr_d_lit(6, "c_eps_det")
         asm.fcmp_d(5, 6)
+        asm.b_cond("gt", f"_unc_dabsok_{tag}")
+        emit_exit(asm, 11)
+        asm.label(f"_unc_dabsok_{tag}")
+        asm.fcmp_d(5, 7)
         asm.b_cond("gt", f"_unc_dok_{tag}")
         emit_exit(asm, 11)
         asm.label(f"_unc_dok_{tag}")
@@ -2199,7 +2421,7 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     asm.add(0, 24, 9)
     asm.mul(10, 28, 23)
     asm.add(1, 25, 10)
-    asm.mov(2, 21)
+    asm.mov(2, 20)
     asm.bl("_dot_neon")
     asm.ldr_d(1, 19, CTX_TAU)
     asm.fmul_d(0, 0, 1)
@@ -2496,12 +2718,17 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     asm.b("_fr_find_max")
 
     asm.label("_fr_grid")
+    # Guard mu_max - r_min > 0.0
+    asm.fsub_d(2, 1, 0)
+    asm.fcmp_d_zero(2)
+    asm.b_cond("gt", "_fr_span_ok")
+    emit_exit(asm, 13)
+    asm.label("_fr_span_ok")
     # Save r_min, mu_max, r_prev on stack (32 bytes)
     asm.sub_imm(SP, SP, 32)
     asm.str_d(0, SP, 0)  # r_min
     asm.str_d(1, SP, 8)  # mu_max
     asm.str_d(0, SP, 16)  # r_prev = r_min
-    asm.fsub_d(2, 1, 0)
     asm.ldr_d_lit(3, "c_092")
     asm.fmadd_d(2, 2, 3, 0)  # r_max = r_min + 0.92*(mu_max - r_min)
     asm.fsub_d(2, 2, 0)  # span = r_max - r_min
@@ -2511,7 +2738,7 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     asm.fdiv_d(2, 2, 3)  # dr = span / (n_fr - 1)
     asm.str_d(2, SP, 24)
 
-    # Populate frontier_ret, frontier_vol_sample, frontier_vol_lw
+    # Populate frontier_ret, frontier_vol_sample, frontier_vol_lw (using centered-scaled rh)
     asm.ldr(10, 19, CTX_O_FR_RET)
     asm.ldr(11, 19, CTX_O_FR_VS)
     asm.ldr(12, 19, CTX_O_FR_VLW)
@@ -2524,6 +2751,10 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_d(10, 19, CTX_CL)
     asm.ldr_d(11, 19, CTX_DL)
     asm.ldr_d_lit(12, "c_two")
+    asm.ldr_d(16, 19, CTX_MUBAR)
+    asm.ldr_d_lit(17, "c_one")
+    asm.ldr_d(18, 19, CTX_MUSCALE)
+    asm.fdiv_d(17, 17, 18)  # inv_mu_scale
 
     asm.movz(9, 0)  # m
     asm.label("_fr_an_loop")
@@ -2532,18 +2763,20 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     asm.ucvtf_d_x(3, 9)
     asm.fmadd_d(3, 3, 2, 0)  # rt = r_min + m * dr
     asm.str_d_reg_lsl3(3, 10, 9)
-    # sample vol = sqrt((aS*rt^2 - 2*bS*rt + cS) / DS)
-    asm.fmul_d(13, 3, 3)
+    asm.fsub_d(18, 3, 16)
+    asm.fmul_d(18, 18, 17)  # rh = (rt - mu_bar) / mu_scale
+    # sample vol = sqrt((aS*rh^2 - 2*bS*rh + cS) / DS)
+    asm.fmul_d(13, 18, 18)
     asm.fmadd_d(14, 4, 13, 6)
     asm.fmul_d(15, 12, 5)
-    asm.fmsub_d(14, 15, 3, 14)
+    asm.fmsub_d(14, 15, 18, 14)
     asm.fdiv_d(14, 14, 7)
     asm.fsqrt_d(14, 14)
     asm.str_d_reg_lsl3(14, 11, 9)
     # lw vol
     asm.fmadd_d(14, 8, 13, 10)
     asm.fmul_d(15, 12, 9)
-    asm.fmsub_d(14, 15, 3, 14)
+    asm.fmsub_d(14, 15, 18, 14)
     asm.fdiv_d(14, 14, 11)
     asm.fsqrt_d(14, 14)
     asm.str_d_reg_lsl3(14, 12, 9)
@@ -2582,6 +2815,10 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_d(2, SP, 8)  # mu_max
     asm.fsub_d(3, 0, 1)
     asm.fsub_d(4, 2, 1)
+    asm.fcmp_d_zero(4)
+    asm.b_cond("gt", "_fr_denom_ok")
+    emit_exit(asm, 13)
+    asm.label("_fr_denom_ok")
     asm.fdiv_d(3, 3, 4)  # theta
     asm.ldr_d_lit(4, "c_one")
     asm.fsub_d(4, 4, 3)  # 1 - theta
@@ -2785,7 +3022,7 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     for strat_i, w_scr in [(0, SCR_WEW), (1, SCR_WS), (2, SCR_WL), (3, SCR_WLO)]:
         asm.mov(0, 29)
         _ptr_from_ctx(asm, 1, w_scr)
-        asm.mov(2, 21)
+        asm.mov(2, 20)
         asm.bl("_dot_neon")
         asm.add(11, 27, 28)
         asm.ldr(12, 19, CTX_O_OOS_R)
@@ -2853,6 +3090,11 @@ def build_portfolio_binary(out_path: pathlib.Path) -> dict:
     asm.fsqrt_d(3, 3)  # std_d
     asm.fmul_d(4, 2, 6)  # ann_mean
     asm.fmul_d(5, 3, 7)  # ann_vol
+    asm.ldr_d_lit(13, "c_eps_chol")
+    asm.fcmp_d(5, 13)
+    asm.b_cond("gt", "_sum_vol_ok")
+    emit_exit(asm, 14)
+    asm.label("_sum_vol_ok")
     asm.fsub_d(12, 4, 8)
     asm.fdiv_d(12, 12, 5)  # ann_sharpe
 
