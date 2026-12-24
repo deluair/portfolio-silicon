@@ -1,0 +1,116 @@
+{
+  "dataset": "Kenneth R. French 49 Daily Industry Portfolios (Value-Weighted)",
+  "source_url": "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/49_Industry_Portfolios_Daily_CSV.zip",
+  "source_banner": "This file was created using the 202610 CRSP database.",
+  "source_zip_sha256": "40f34cf571d1f6ae4aed9474ef4445adfdd06a34f6bd826b5830853d50d68353",
+  "fetched_utc": "2026-12-24T13:46:33Z",
+  "date_start": 20000103,
+  "date_end": 20261030,
+  "n_days": 6748,
+  "n_industries": 49,
+  "stride_N": 50,
+  "industries": [
+    "Agric",
+    "Food",
+    "Soda",
+    "Beer",
+    "Smoke",
+    "Toys",
+    "Fun",
+    "Books",
+    "Hshld",
+    "Clths",
+    "Hlth",
+    "MedEq",
+    "Drugs",
+    "Chems",
+    "Rubbr",
+    "Txtls",
+    "BldMt",
+    "Cnstr",
+    "Steel",
+    "FabPr",
+    "Mach",
+    "ElcEq",
+    "Autos",
+    "Aero",
+    "Ships",
+    "Guns",
+    "Gold",
+    "Mines",
+    "Coal",
+    "Oil",
+    "Util",
+    "Telcm",
+    "PerSv",
+    "BusSv",
+    "Hardw",
+    "Softw",
+    "Chips",
+    "LabEq",
+    "Paper",
+    "Boxes",
+    "Trans",
+    "Whlsl",
+    "Rtail",
+    "Meals",
+    "Banks",
+    "Insur",
+    "RlEst",
+    "Fin",
+    "Other"
+  ],
+  "missing_values_count": 0,
+  "units": "daily decimal return (raw percentage / 100.0)",
+  "parameters": {
+    "T_win": 252,
+    "step": 21,
+    "n_windows": 309,
+    "n_frontier": 25,
+    "K_views": 3,
+    "rf_daily": 7.936507936507937e-05,
+    "tau": 0.05,
+    "delta_risk": 2.5,
+    "qp_tol": 1e-13,
+    "qp_max_iter": 20000
+  },
+  "black_litterman_views": [
+    {
+      "id": 1,
+      "type": "relative",
+      "description": "0.5*Chips + 0.5*Softw - 0.5*Coal - 0.5*Steel = +3.50% ann.",
+      "q_daily": 0.0001388888888888889,
+      "omega_diag": 2.154675937049033e-05
+    },
+    {
+      "id": 2,
+      "type": "relative",
+      "description": "0.5*Drugs + 0.5*MedEq - 0.5*Autos - 0.5*Aero = +2.00% ann.",
+      "q_daily": 7.936507936507937e-05,
+      "omega_diag": 8.66598248512853e-06
+    },
+    {
+      "id": 3,
+      "type": "absolute",
+      "description": "(Util + Food + Hshld)/3 = +7.00% ann.",
+      "q_daily": 0.0002777777777777778,
+      "omega_diag": 4.577981237755099e-06
+    }
+  ],
+  "citations": [
+    "Markowitz, H. (1952). Portfolio Selection. Journal of Finance, 7(1), 77-91.",
+    "Ledoit, O., & Wolf, M. (2004). A Well-Conditioned Estimator for Large-Dimensional Covariance Matrices. Journal of Multivariate Analysis, 88(2), 365-411.",
+    "Black, F., & Litterman, R. (1992). Global Portfolio Optimization. Financial Analysts Journal, 48(5), 28-43.",
+    "French, K. R. (2026). 49 Industry Portfolios Daily. Kenneth R. French Data Library, Tuck School of Business at Dartmouth."
+  ],
+  "files": {
+    "data/ff49_daily_2000_2026.csv": {
+      "bytes": 3854622,
+      "sha256": "b33bf9a4eca813beae2462d85c132370d05588fb1cd495fec8c0e0e8a5021951"
+    },
+    "data/ff49_daily.bin": {
+      "bytes": 2700976,
+      "sha256": "44051384764fcfe7ee8a181e1aedc6b2e5877ca855e22be67875dda86111de26"
+    }
+  }
+}
