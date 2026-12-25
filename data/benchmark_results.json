@@ -1,48 +1,48 @@
 {
   "hardware": {
-    "cpu": "Apple M5",
+    "cpu": "Apple M5 Max",
     "arch": "arm64",
     "os": "macOS 27.3.1",
-    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
     "arm64_cntfrq_hz": 24000000,
     "c_cntfrq_hz": 1000000000,
     "warmup_reps": 8,
     "wall_clock_cross_check_ms": {
       "arm64_neon": {
-        "compute_cntvct_median_ms": 19.011083,
-        "subprocess_wall_median_ms": 22.738167,
-        "launch_and_io_overhead_ms": 3.727084
+        "compute_cntvct_median_ms": 14.800458,
+        "subprocess_wall_median_ms": 18.28575,
+        "launch_and_io_overhead_ms": 3.485292
       },
       "c_neon_intrinsics": {
-        "compute_cntvct_median_ms": 15.778505,
-        "subprocess_wall_median_ms": 19.312958,
-        "launch_and_io_overhead_ms": 3.534453
+        "compute_cntvct_median_ms": 15.952028,
+        "subprocess_wall_median_ms": 19.604125,
+        "launch_and_io_overhead_ms": 3.652097
       },
       "c_scalar_o3": {
-        "compute_cntvct_median_ms": 17.541691,
-        "subprocess_wall_median_ms": 21.127875,
-        "launch_and_io_overhead_ms": 3.586184
+        "compute_cntvct_median_ms": 17.745148,
+        "subprocess_wall_median_ms": 21.371875,
+        "launch_and_io_overhead_ms": 3.626727
       }
     }
   },
   "binary": {
     "path": "dist/portfolio_arm64",
     "total_bytes": 16636,
-    "sha256": "08eaa2394e9d155a4f9f96342d96d280aaf6c21793820f0441eaec4c4b26ea55",
+    "sha256": "59ac0620c3ed0b68f90bbf855100de7eec708f5007486709fa15f4c6d9d26cda",
     "instruction_count": 2888,
-    "neon_2d_opcode_count": 50,
+    "neon_2d_opcode_count": 130,
     "code_bytes": 11552,
     "rodata_bytes": 231,
     "payload_bytes": 11783,
     "c_neon_intrinsics_receipt": {
       "total_bytes": 50848,
-      "sha256": "e73c92865ba5ff67c4d79adb8dbbf5a58caf0bd3ac3b3eb4898db5168832d275",
+      "sha256": "f8e17841d4b43e6edc169a82c808e6ec83cfc1e1f8f10603d76c126b75abe7bf",
       "instruction_count": 6674,
       "neon_2d_opcode_count": 467
     },
     "c_scalar_o3_receipt": {
       "total_bytes": 50728,
-      "sha256": "c0ced77e3d4abd45918550ca8699a9a1cd787822ff049184af2215e6fa6b0571",
+      "sha256": "e0d5a7bb4e41e55b8b392f20afcf1fbfbf437222ae571b5047ddfd0f2a076ddb",
       "instruction_count": 6819,
       "neon_2d_opcode_count": 427
     }
@@ -67,115 +67,115 @@
     "arm64_neon": {
       "reps": 15,
       "samples_ms": [
-        18.76425,
-        19.42375,
-        20.622375,
-        19.732292,
-        19.1725,
-        19.249125,
-        19.011083,
-        18.943167,
-        18.912833,
-        18.967708,
-        19.348667,
-        19.101208,
-        18.863458,
-        18.923958,
-        18.826333
+        14.770708,
+        14.828083,
+        14.769458,
+        14.852833,
+        14.860292,
+        14.800458,
+        14.808167,
+        14.804667,
+        15.00825,
+        14.792708,
+        14.787167,
+        14.778458,
+        14.910167,
+        14.770542,
+        14.788083
       ],
-      "median_ms": 19.011083,
-      "mean_ms": 19.190847,
-      "min_ms": 18.76425,
-      "max_ms": 20.622375,
-      "stdev_ms": 0.474143,
-      "windows_per_sec": 16253.68
+      "median_ms": 14.800458,
+      "mean_ms": 14.822003,
+      "min_ms": 14.769458,
+      "max_ms": 15.00825,
+      "stdev_ms": 0.064934,
+      "windows_per_sec": 20877.73
     },
     "c_neon_intrinsics": {
       "reps": 15,
       "samples_ms": [
-        15.762171,
-        15.719279,
-        16.936339,
-        16.94959,
-        16.058972,
-        16.030186,
-        15.768838,
-        15.98592,
-        15.762653,
-        15.778505,
-        15.74953,
-        15.776379,
-        15.772797,
-        15.798254,
-        15.800564
+        15.928759,
+        15.9092,
+        15.904368,
+        15.996711,
+        15.971484,
+        15.912301,
+        15.957485,
+        15.912367,
+        15.952028,
+        16.057788,
+        15.934051,
+        15.952901,
+        16.022061,
+        15.963461,
+        15.926242
       ],
-      "median_ms": 15.778505,
-      "mean_ms": 15.976665,
-      "min_ms": 15.719279,
-      "max_ms": 16.94959,
-      "stdev_ms": 0.406545,
-      "windows_per_sec": 19583.6
+      "median_ms": 15.952028,
+      "mean_ms": 15.953414,
+      "min_ms": 15.904368,
+      "max_ms": 16.057788,
+      "stdev_ms": 0.044227,
+      "windows_per_sec": 19370.58
     },
     "c_scalar_o3": {
       "reps": 15,
       "samples_ms": [
-        17.484489,
-        17.541691,
-        19.457673,
-        17.738296,
-        17.769272,
-        18.407225,
-        17.561982,
-        17.528275,
-        17.490697,
-        17.548982,
-        17.477031,
-        17.677738,
-        17.534007,
-        17.487697,
-        17.526608
+        17.632826,
+        17.707029,
+        17.770188,
+        17.771814,
+        17.759146,
+        17.745148,
+        17.706154,
+        17.698862,
+        17.800456,
+        17.687153,
+        17.688986,
+        17.630267,
+        17.769564,
+        17.801808,
+        18.032579
       ],
-      "median_ms": 17.541691,
-      "mean_ms": 17.748778,
-      "min_ms": 17.477031,
-      "max_ms": 19.457673,
-      "stdev_ms": 0.52778,
-      "windows_per_sec": 17615.18
+      "median_ms": 17.745148,
+      "mean_ms": 17.746799,
+      "min_ms": 17.630267,
+      "max_ms": 18.032579,
+      "stdev_ms": 0.095776,
+      "windows_per_sec": 17413.21
     },
     "python_sklearn_activeset": {
       "reps": 3,
       "samples_ms": [
-        202.797209,
-        200.940084,
-        201.07525
+        195.198292,
+        200.436167,
+        189.766417
       ],
-      "median_ms": 201.07525,
-      "mean_ms": 201.604181,
-      "min_ms": 200.940084,
-      "max_ms": 202.797209,
-      "stdev_ms": 1.035401,
-      "windows_per_sec": 1536.74
+      "median_ms": 195.198292,
+      "mean_ms": 195.133625,
+      "min_ms": 189.766417,
+      "max_ms": 200.436167,
+      "stdev_ms": 5.335169,
+      "windows_per_sec": 1583.01
     },
     "python_sklearn_scipy": {
       "reps": 3,
       "samples_ms": [
-        2514.366292,
-        2554.729958,
-        2480.860958
+        2391.338458,
+        2396.558417,
+        2370.451542
       ],
-      "median_ms": 2514.366292,
-      "mean_ms": 2516.652403,
-      "min_ms": 2480.860958,
-      "max_ms": 2554.729958,
-      "stdev_ms": 36.987525,
-      "windows_per_sec": 122.89
+      "median_ms": 2391.338458,
+      "mean_ms": 2386.116139,
+      "min_ms": 2370.451542,
+      "max_ms": 2396.558417,
+      "stdev_ms": 13.814727,
+      "windows_per_sec": 129.22
     }
   },
   "speedups": {
-    "arm64_vs_c_neon": 0.83,
-    "arm64_vs_c_scalar": 0.923,
-    "arm64_vs_python_activeset": 10.6,
-    "arm64_vs_python_sklearn_scipy": 132.3
+    "arm64_vs_c_neon": 1.078,
+    "arm64_vs_c_scalar": 1.199,
+    "arm64_vs_python_activeset": 13.2,
+    "arm64_vs_python_sklearn_scipy": 161.6
   },
   "kkt_gaps": {
     "arm64_lo_gmvp_full": 1.3552527156068805e-20,
